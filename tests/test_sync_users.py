@@ -1228,3 +1228,312 @@ class TestTimeCampSynchronizer:
 
         mock_timecamp_api.delete_group.assert_not_called()
         mock_sleep.assert_not_called()
+
+
+CROWE_ROOT = "100"
+CROWE_CZ = "200"
+CROWE_MANUAL = "300"
+CROWE_STAFF = "400"
+CROWE_PAYROLL = "401"
+CROWE_JUNIORS = "402"
+CROWE_INTERNS = "403"
+CROWE_OUTSIDE_STAFF = "410"
+CROWE_OUTSIDE_JUNIORS = "411"
+
+
+def crowe_groups():
+    """CZ_CA_Contract_Administration sits between CZ and the two real teams.
+
+    Staff_CZ and Juniors also exist directly under CZ. Those are the duplicates
+    a previous sync created before the manual group was taken into account.
+    """
+    return [
+        {"group_id": CROWE_ROOT, "name": "Crowe", "parent_id": "0"},
+        {"group_id": CROWE_CZ, "name": "CZ", "parent_id": CROWE_ROOT},
+        {"group_id": CROWE_MANUAL, "name": "CZ_CA_Contract_Administration", "parent_id": CROWE_CZ},
+        {"group_id": CROWE_STAFF, "name": "Staff_CZ", "parent_id": CROWE_MANUAL},
+        {"group_id": CROWE_PAYROLL, "name": "Payroll CZ", "parent_id": CROWE_MANUAL},
+        {"group_id": CROWE_JUNIORS, "name": "Juniors", "parent_id": CROWE_STAFF},
+        {"group_id": CROWE_INTERNS, "name": "Interns", "parent_id": CROWE_JUNIORS},
+        {"group_id": CROWE_OUTSIDE_STAFF, "name": "Staff_CZ", "parent_id": CROWE_CZ},
+        {"group_id": CROWE_OUTSIDE_JUNIORS, "name": "Juniors", "parent_id": CROWE_OUTSIDE_STAFF},
+    ]
+
+
+def crowe_source_users():
+    def user(email, name, breadcrumb, status="active", role="user"):
+        return {
+            "timecamp_email": email,
+            "timecamp_user_name": name,
+            "timecamp_role": role,
+            "timecamp_status": status,
+            "timecamp_groups_breadcrumb": breadcrumb,
+            "timecamp_real_email": f"real-{email}",
+            "timecamp_external_id": f"ext-{email}",
+        }
+
+    return [
+        user("anna@crowe.test", "Anna New", "CZ/Staff_CZ", role="supervisor"),
+        user("beata@crowe.test", "Beata", "CZ/Payroll CZ"),
+        user("left@crowe.test", "Left New", "CZ/Staff_CZ"),
+        user("intern@crowe.test", "Intern New", "CZ/Staff_CZ/Juniors/Interns"),
+        user("mover@crowe.test", "Mover", "CZ/Staff_CZ"),
+        user("olddup@crowe.test", "Old Duplicate", "CZ/Staff_CZ"),
+        user("inactive@crowe.test", "Inactive", "CZ/Payroll CZ", status="inactive"),
+        user("newbie@crowe.test", "Newbie", "CZ/Staff_CZ/Juniors/Interns"),
+    ]
+
+
+def crowe_timecamp_users():
+    def user(user_id, email, name, group_id, enabled=True):
+        return {
+            "user_id": user_id,
+            "email": email,
+            "display_name": name,
+            "group_id": group_id,
+            "is_enabled": enabled,
+        }
+
+    return [
+        user("1", "anna@crowe.test", "Anna Old", CROWE_STAFF),
+        user("2", "beata@crowe.test", "Beata", CROWE_PAYROLL),
+        user("3", "left@crowe.test", "Left Old", CROWE_STAFF, enabled=False),
+        user("8", "intern@crowe.test", "Intern Old", CROWE_INTERNS),
+        user("6", "mover@crowe.test", "Mover", CROWE_CZ),
+        user("7", "olddup@crowe.test", "Old Duplicate", CROWE_OUTSIDE_STAFF),
+        user("4", "ghost@crowe.test", "Ghost", CROWE_STAFF),
+        user("5", "inactive@crowe.test", "Inactive", CROWE_PAYROLL),
+    ]
+
+
+def configure_crowe_api(mock_timecamp_api, mock_timecamp_config, protect=True):
+    mock_timecamp_config.root_group_id = 100
+    mock_timecamp_config.disabled_users_group_id = 999
+    mock_timecamp_config.remove_empty_groups = False
+    mock_timecamp_config.manual_group_ids = {300} if protect else set()
+    mock_timecamp_config.frozen_group_ids = {300} if protect else set()
+    mock_timecamp_api.get_groups.return_value = crowe_groups()
+    mock_timecamp_api.get_users.return_value = crowe_timecamp_users()
+    mock_timecamp_api.get_user_settings_bulk.return_value = {
+        "additional_email": {},
+        "external_id": {},
+        "added_manually": {},
+        "disabled_user": {1: "0", 2: "0", 8: "0", 6: "0", 7: "0", 4: "0", 5: "0", 3: "1"},
+    }
+    mock_timecamp_api.get_user_roles.return_value = {
+        "1": [{"group_id": CROWE_STAFF, "role_id": "3"}],
+        "6": [{"group_id": CROWE_CZ, "role_id": "3"}],
+        "7": [{"group_id": CROWE_OUTSIDE_STAFF, "role_id": "3"}],
+        "8": [{"group_id": CROWE_INTERNS, "role_id": "3"}],
+    }
+    mock_timecamp_api.add_group.return_value = "900"
+
+
+class TestCroweManualFrozenGroups:
+    """Artificial CZ_CA_Contract_Administration and its subgroups."""
+
+    def test_visible_paths_skip_manual_group_and_prefer_inside_duplicate(
+        self, mock_timecamp_api, mock_timecamp_config
+    ):
+        configure_crowe_api(mock_timecamp_api, mock_timecamp_config)
+        sync = TimeCampSynchronizer(mock_timecamp_api, mock_timecamp_config)
+
+        paths = sync._build_group_paths(crowe_groups())
+
+        assert "CZ_CA_Contract_Administration" not in "/".join(paths)
+        assert paths["Crowe/CZ/Staff_CZ"]["group_id"] == CROWE_STAFF
+        assert paths["Crowe/CZ/Payroll CZ"]["group_id"] == CROWE_PAYROLL
+        assert paths["Crowe/CZ/Staff_CZ/Juniors"]["group_id"] == CROWE_JUNIORS
+        assert paths["Crowe/CZ/Staff_CZ/Juniors/Interns"]["group_id"] == CROWE_INTERNS
+        assert CROWE_OUTSIDE_STAFF not in {group["group_id"] for group in paths.values()}
+        assert CROWE_OUTSIDE_JUNIORS not in {group["group_id"] for group in paths.values()}
+
+    def test_without_protection_dry_run_creates_duplicate_subgroups(
+        self, mock_timecamp_api, mock_timecamp_config, caplog
+    ):
+        """Right after the manual move, before any duplicate exists, sync recreates the teams under CZ."""
+        configure_crowe_api(mock_timecamp_api, mock_timecamp_config, protect=False)
+        mock_timecamp_api.get_groups.return_value = [
+            group for group in crowe_groups()
+            if group["group_id"] not in {CROWE_OUTSIDE_STAFF, CROWE_OUTSIDE_JUNIORS}
+        ]
+        sync = TimeCampSynchronizer(mock_timecamp_api, mock_timecamp_config)
+
+        with caplog.at_level("INFO", logger="timecamp_sync_v2"):
+            sync.sync(crowe_source_users(), dry_run=True)
+
+        assert "[DRY RUN] Would create group: Staff_CZ under parent 200" in caplog.text
+        assert "[DRY RUN] Would create group: Payroll CZ under parent 200" in caplog.text
+        assert "[DRY RUN] Would create group: Juniors under parent -1" in caplog.text
+
+    def test_dry_run_does_not_create_or_rewrite_protected_subgroups(
+        self, mock_timecamp_api, mock_timecamp_config, caplog
+    ):
+        configure_crowe_api(mock_timecamp_api, mock_timecamp_config)
+        sync = TimeCampSynchronizer(mock_timecamp_api, mock_timecamp_config)
+
+        with caplog.at_level("INFO", logger="timecamp_sync_v2"):
+            sync.sync(crowe_source_users(), dry_run=True)
+
+        assert "[DRY RUN] Would create group: Staff_CZ" not in caplog.text
+        assert "[DRY RUN] Would create group: Payroll CZ" not in caplog.text
+        assert "[DRY RUN] Would create group: Juniors" not in caplog.text
+        assert "[DRY RUN] Would create group: Interns" not in caplog.text
+        assert "[DRY RUN] Would create group: CZ " not in caplog.text
+        assert "Would update user mover@crowe.test: group to 'CZ/Staff_CZ' (ID: 400)" in caplog.text
+        assert "Would update user olddup@crowe.test: group to 'CZ/Staff_CZ' (ID: 400)" in caplog.text
+        assert "Would create user: newbie@crowe.test in group 'CZ/Staff_CZ/Juniors/Interns'" in caplog.text
+        assert "Skipping updates for user anna@crowe.test" in caplog.text
+        assert "Skipping updates for user intern@crowe.test" in caplog.text
+        assert "Skipping updates for user left@crowe.test" in caplog.text
+        assert "Would re-enable user left@crowe.test" not in caplog.text
+        assert "Would deactivate user ghost@crowe.test" in caplog.text
+        assert "Would deactivate user inactive@crowe.test" in caplog.text
+        assert "Would move" not in caplog.text
+        mock_timecamp_api.add_group.assert_not_called()
+        mock_timecamp_api.update_user.assert_not_called()
+        mock_timecamp_api.add_user.assert_not_called()
+
+    def test_sync_moves_outsiders_in_and_disables_frozen_users_in_place(
+        self, mock_timecamp_api, mock_timecamp_config
+    ):
+        configure_crowe_api(mock_timecamp_api, mock_timecamp_config)
+        sync = TimeCampSynchronizer(mock_timecamp_api, mock_timecamp_config)
+
+        with patch("timecamp_sync_users.time.sleep"):
+            sync.sync(crowe_source_users(), dry_run=False)
+
+        mock_timecamp_api.add_group.assert_not_called()
+        mock_timecamp_api.add_user.assert_called_once_with(
+            "newbie@crowe.test", "Newbie", CROWE_INTERNS
+        )
+        assert mock_timecamp_api.update_user.call_args_list == [
+            call(6, {"groupId": CROWE_STAFF}, CROWE_CZ),
+            call(7, {"groupId": CROWE_STAFF}, CROWE_OUTSIDE_STAFF),
+        ]
+        disabled = [
+            args
+            for args in mock_timecamp_api.update_user_setting.call_args_list
+            if args.args[1] == "disabled_user"
+        ]
+        assert disabled == [
+            call(4, "disabled_user", "1"),
+            call(5, "disabled_user", "1"),
+        ]
+        assert call(3, "disabled_user", "0") not in mock_timecamp_api.update_user_setting.call_args_list
+        assert sync.frozen_subtree_ids == {
+            CROWE_MANUAL, CROWE_STAFF, CROWE_PAYROLL, CROWE_JUNIORS, CROWE_INTERNS
+        }
+
+    def test_missing_subgroup_is_created_under_the_matched_parent(
+        self, mock_timecamp_api, mock_timecamp_config, caplog
+    ):
+        configure_crowe_api(mock_timecamp_api, mock_timecamp_config)
+        source = [{
+            "timecamp_email": "newteam@crowe.test",
+            "timecamp_user_name": "New Team",
+            "timecamp_role": "user",
+            "timecamp_status": "active",
+            "timecamp_groups_breadcrumb": "CZ/Staff_CZ/NewTeam",
+        }]
+        sync = TimeCampSynchronizer(mock_timecamp_api, mock_timecamp_config)
+
+        with caplog.at_level("INFO", logger="timecamp_sync_v2"):
+            sync._sync_groups({
+                "CZ", "CZ/Staff_CZ", "CZ/Staff_CZ/NewTeam"
+            }, dry_run=True)
+
+        assert "[DRY RUN] Would create group: NewTeam under parent 400" in caplog.text
+        assert "[DRY RUN] Would create group: Staff_CZ" not in caplog.text
+        mock_timecamp_api.add_group.assert_not_called()
+
+    def test_frozen_user_keeps_custom_fields(self, mock_timecamp_api, mock_timecamp_config):
+        sync = TimeCampSynchronizer(mock_timecamp_api, mock_timecamp_config)
+        sync.frozen_subtree_ids = {CROWE_STAFF}
+        sync.custom_field_values = {1: {7: "OLD"}}
+        existing = {
+            "user_id": "1",
+            "email": "anna@crowe.test",
+            "display_name": "Anna Old",
+            "group_id": CROWE_STAFF,
+            "is_enabled": False,
+        }
+        source = {
+            "timecamp_user_name": "Anna New",
+            "timecamp_role": "supervisor",
+            "timecamp_real_email": "anna.real@crowe.test",
+            "timecamp_external_id": "ext-anna",
+            "timecamp_custom_fields": {"Cost center": "NEW"},
+        }
+
+        sync._update_existing_user(
+            existing, source, CROWE_PAYROLL, "CZ/Payroll CZ",
+            {}, {}, {}, {}, False, dry_run=False
+        )
+
+        mock_timecamp_api.update_user.assert_not_called()
+        mock_timecamp_api.update_user_setting.assert_not_called()
+        mock_timecamp_api.set_additional_email.assert_not_called()
+        mock_timecamp_api.assign_custom_field_value.assert_not_called()
+
+    def test_removes_empty_groups_with_the_same_name_as_a_frozen_subgroup(
+        self, mock_timecamp_api, mock_timecamp_config
+    ):
+        mock_timecamp_config.frozen_group_ids = {300}
+        mock_timecamp_api.get_groups.return_value = [
+            {"group_id": "100", "name": "Crowe", "parent_id": "0"},
+            {"group_id": "200", "name": "CZ", "parent_id": "100"},
+            {"group_id": "300", "name": "CZ_CA_Contract_Administration", "parent_id": "200"},
+            {"group_id": "400", "name": "Staff_CZ", "parent_id": "300"},
+            {"group_id": "402", "name": "Juniors", "parent_id": "400"},
+            {"group_id": "410", "name": "Staff_CZ", "parent_id": "200"},
+            {"group_id": "411", "name": "Juniors", "parent_id": "410"},
+            {"group_id": "420", "name": "Staff_CZ", "parent_id": "200"},
+            {"group_id": "430", "name": "Other", "parent_id": "200"},
+            {"group_id": "440", "name": "Empty inside", "parent_id": "300"},
+        ]
+        mock_timecamp_api.get_users.return_value = [
+            {"user_id": "1", "group_id": "400"},
+            {"user_id": "7", "group_id": "420"},
+        ]
+        sync = TimeCampSynchronizer(mock_timecamp_api, mock_timecamp_config)
+
+        sync._remove_empty_copies_of_frozen_subgroups(dry_run=False)
+
+        assert mock_timecamp_api.delete_group.call_args_list == [call(411), call(410)]
+
+    def test_keeps_same_name_group_that_only_has_a_disabled_user(
+        self, mock_timecamp_api, mock_timecamp_config
+    ):
+        mock_timecamp_config.frozen_group_ids = {300}
+        mock_timecamp_api.get_groups.return_value = [
+            {"group_id": "300", "name": "CZ_CA_Contract_Administration", "parent_id": "200"},
+            {"group_id": "400", "name": "Staff_CZ", "parent_id": "300"},
+            {"group_id": "410", "name": "Staff_CZ", "parent_id": "200"},
+        ]
+        mock_timecamp_api.get_users.return_value = [
+            {"user_id": "3", "group_id": "410", "is_enabled": False},
+        ]
+        sync = TimeCampSynchronizer(mock_timecamp_api, mock_timecamp_config)
+
+        sync._remove_empty_copies_of_frozen_subgroups(dry_run=False)
+
+        mock_timecamp_api.delete_group.assert_not_called()
+
+    def test_dry_run_does_not_delete_empty_duplicate_groups(
+        self, mock_timecamp_api, mock_timecamp_config, caplog
+    ):
+        mock_timecamp_config.frozen_group_ids = {300}
+        mock_timecamp_api.get_groups.return_value = [
+            {"group_id": "300", "name": "CZ_CA_Contract_Administration", "parent_id": "200"},
+            {"group_id": "400", "name": "Staff_CZ", "parent_id": "300"},
+            {"group_id": "410", "name": "Staff_CZ", "parent_id": "200"},
+        ]
+        mock_timecamp_api.get_users.return_value = []
+        sync = TimeCampSynchronizer(mock_timecamp_api, mock_timecamp_config)
+
+        with caplog.at_level("INFO", logger="timecamp_sync_v2"):
+            sync._remove_empty_copies_of_frozen_subgroups(dry_run=True)
+
+        mock_timecamp_api.delete_group.assert_not_called()
+        assert "Would remove empty duplicate group: 'Staff_CZ' (ID: 410)" in caplog.text

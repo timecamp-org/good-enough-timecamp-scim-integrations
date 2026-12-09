@@ -3,11 +3,14 @@ Tests for common utility functions.
 """
 import pytest
 import os
+from unittest.mock import patch
 from common.utils import (
     TimeCampConfig,
     clean_name,
     clean_department_path,
+    collect_subtree_group_ids,
     get_users_file,
+    parse_id_list,
 )
 
 
@@ -77,6 +80,8 @@ class TestTimeCampConfig:
                 assert config.disable_new_users is False
                 assert config.disable_user_deactivation is False
                 assert config.prepare_transform_config == ''
+                assert config.manual_group_ids == set()
+                assert config.frozen_group_ids == set()
     
     def test_from_env_boolean_parsing(self, monkeypatch):
         """Test parsing of boolean environment variables."""
@@ -276,6 +281,55 @@ class TestGetUsersFile:
         with patch('common.storage.file_exists', return_value=False):
             with pytest.raises(FileNotFoundError, match="var/users.json file not found"):
                 get_users_file()
+
+
+class TestManualAndFrozenGroupIds:
+    """TIMECAMP_MANUAL_GROUP_IDS and TIMECAMP_FROZEN_GROUP_IDS."""
+
+    def test_parse_id_list(self):
+        assert parse_id_list("300, 400,400") == {300, 400}
+        assert parse_id_list("") == set()
+        assert parse_id_list(None) == set()
+
+    def test_collect_subtree_group_ids_includes_descendants_only(self):
+        groups = [
+            {"group_id": "200", "parent_id": "100"},
+            {"group_id": "300", "parent_id": "200"},
+            {"group_id": "400", "parent_id": "300"},
+            {"group_id": "401", "parent_id": "300"},
+            {"group_id": "402", "parent_id": "400"},
+            {"group_id": "410", "parent_id": "200"},
+        ]
+
+        assert collect_subtree_group_ids(groups, {300}) == {"300", "400", "401", "402"}
+
+    def test_from_env_parses_group_id_lists(self):
+        env = {
+            "TIMECAMP_API_KEY": "test_key",
+            "TIMECAMP_ROOT_GROUP_ID": "100",
+            "TIMECAMP_MANUAL_GROUP_IDS": "300, 301",
+            "TIMECAMP_FROZEN_GROUP_IDS": "300",
+        }
+
+        with patch("common.utils.load_dotenv"):
+            with patch.dict(os.environ, env, clear=True):
+                config = TimeCampConfig.from_env()
+
+        assert config.manual_group_ids == {300, 301}
+        assert config.frozen_group_ids == {300}
+
+    @pytest.mark.parametrize("variable", ["TIMECAMP_MANUAL_GROUP_IDS", "TIMECAMP_FROZEN_GROUP_IDS"])
+    def test_from_env_rejects_root_group_id(self, variable):
+        env = {
+            "TIMECAMP_API_KEY": "test_key",
+            "TIMECAMP_ROOT_GROUP_ID": "100",
+            variable: "100",
+        }
+
+        with patch("common.utils.load_dotenv"):
+            with patch.dict(os.environ, env, clear=True):
+                with pytest.raises(ValueError, match="TIMECAMP_ROOT_GROUP_ID"):
+                    TimeCampConfig.from_env()
 
 
 class TestIntegration:

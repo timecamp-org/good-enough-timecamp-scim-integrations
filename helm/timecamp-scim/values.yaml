@@ -186,6 +186,8 @@ config:
     useIsSupervisorRole: false  # Use is_supervisor boolean field to determine supervisor role
     disabledUsersGroupId: 0  # Optional: move disabled users to this TimeCamp group ID; 0 disables it
     syncPersistentSettings: false  # Persist selected TimeCamp settings between sync runs
+    manualGroupIds: ""  # Comma-separated group IDs that exist only in TimeCamp. Path matching skips them.
+    frozenGroupIds: ""  # Comma-separated group IDs. Users already there stay put. Empty groups with the same name as a subgroup are removed.
   
   # BambooHR Configuration
   bamboohr:

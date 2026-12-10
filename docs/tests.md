@@ -47,6 +47,8 @@ open htmlcov/index.html
 - Re-enable disabled users ✅
 - Set added_manually=0 for user after any update to ensure proper tracking ✅
 - Sync user custom fields from source `custom_fields` (set, clear, skip unchanged, new users) ✅
+- Manual groups (TIMECAMP_MANUAL_GROUP_IDS): path matching sees through them, the group inside wins, empty copies under root are deleted ✅
+- Frozen groups (TIMECAMP_FROZEN_GROUP_IDS): users stay in place, missing users are disabled in place, groups are kept by empty-group cleanup ✅
 
 
 ## Test Suite Overview

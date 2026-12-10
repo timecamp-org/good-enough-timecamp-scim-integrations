@@ -1228,3 +1228,424 @@ class TestTimeCampSynchronizer:
 
         mock_timecamp_api.delete_group.assert_not_called()
         mock_sleep.assert_not_called()
+
+
+# Manual and frozen groups. Group tree used by most tests below:
+#
+# Company (100, sync root)
+# └── Region (200)
+#     ├── Manual_Group (300, manual and frozen, not in the source)
+#     │   ├── Team_A (400)
+#     │   │   └── Juniors (402)
+#     │   │       └── Interns (403)
+#     │   └── Team_B (401)
+#     └── Team_A (410, copy that an earlier sync made)
+#         └── Juniors (411)
+GROUP_ROOT = "100"
+GROUP_REGION = "200"
+GROUP_MANUAL = "300"
+GROUP_TEAM_A = "400"
+GROUP_TEAM_B = "401"
+GROUP_JUNIORS = "402"
+GROUP_INTERNS = "403"
+GROUP_COPY_TEAM_A = "410"
+GROUP_COPY_JUNIORS = "411"
+
+
+def manual_groups_tree():
+    return [
+        {"group_id": GROUP_ROOT, "name": "Company", "parent_id": "0"},
+        {"group_id": GROUP_REGION, "name": "Region", "parent_id": GROUP_ROOT},
+        {"group_id": GROUP_MANUAL, "name": "Manual_Group", "parent_id": GROUP_REGION},
+        {"group_id": GROUP_TEAM_A, "name": "Team_A", "parent_id": GROUP_MANUAL},
+        {"group_id": GROUP_TEAM_B, "name": "Team_B", "parent_id": GROUP_MANUAL},
+        {"group_id": GROUP_JUNIORS, "name": "Juniors", "parent_id": GROUP_TEAM_A},
+        {"group_id": GROUP_INTERNS, "name": "Interns", "parent_id": GROUP_JUNIORS},
+        {"group_id": GROUP_COPY_TEAM_A, "name": "Team_A", "parent_id": GROUP_REGION},
+        {"group_id": GROUP_COPY_JUNIORS, "name": "Juniors", "parent_id": GROUP_COPY_TEAM_A},
+    ]
+
+
+def manual_groups_source_users():
+    def user(email, name, breadcrumb, status="active", role="user"):
+        return {
+            "timecamp_email": email,
+            "timecamp_user_name": name,
+            "timecamp_role": role,
+            "timecamp_status": status,
+            "timecamp_groups_breadcrumb": breadcrumb,
+            "timecamp_real_email": f"real-{email}",
+            "timecamp_external_id": f"ext-{email}",
+        }
+
+    return [
+        user("lead@example.test", "Lead New", "Region/Team_A", role="supervisor"),
+        user("member@example.test", "Member", "Region/Team_B"),
+        user("returning@example.test", "Returning New", "Region/Team_A"),
+        user("intern@example.test", "Intern New", "Region/Team_A/Juniors/Interns"),
+        user("mover@example.test", "Mover", "Region/Team_A"),
+        user("olddup@example.test", "Old Duplicate", "Region/Team_A"),
+        user("inactive@example.test", "Inactive", "Region/Team_B", status="inactive"),
+        user("newbie@example.test", "Newbie", "Region/Team_A/Juniors/Interns"),
+    ]
+
+
+def manual_groups_timecamp_users():
+    def user(user_id, email, name, group_id, enabled=True):
+        return {
+            "user_id": user_id,
+            "email": email,
+            "display_name": name,
+            "group_id": group_id,
+            "is_enabled": enabled,
+        }
+
+    return [
+        user("1", "lead@example.test", "Lead Old", GROUP_TEAM_A),
+        user("2", "member@example.test", "Member", GROUP_TEAM_B),
+        user("3", "returning@example.test", "Returning Old", GROUP_TEAM_A, enabled=False),
+        user("8", "intern@example.test", "Intern Old", GROUP_INTERNS),
+        user("6", "mover@example.test", "Mover", GROUP_REGION),
+        user("7", "olddup@example.test", "Old Duplicate", GROUP_COPY_TEAM_A),
+        user("4", "ghost@example.test", "Ghost", GROUP_TEAM_A),
+        user("5", "inactive@example.test", "Inactive", GROUP_TEAM_B),
+    ]
+
+
+def configure_manual_groups_api(mock_timecamp_api, mock_timecamp_config, protect=True):
+    mock_timecamp_config.root_group_id = int(GROUP_ROOT)
+    mock_timecamp_config.disabled_users_group_id = 999
+    mock_timecamp_config.remove_empty_groups = False
+    mock_timecamp_config.manual_group_ids = {int(GROUP_MANUAL)} if protect else set()
+    mock_timecamp_config.frozen_group_ids = {int(GROUP_MANUAL)} if protect else set()
+    mock_timecamp_api.get_groups.return_value = manual_groups_tree()
+    mock_timecamp_api.get_users.return_value = manual_groups_timecamp_users()
+    mock_timecamp_api.get_user_settings_bulk.return_value = {
+        "additional_email": {},
+        "external_id": {},
+        "added_manually": {},
+        "disabled_user": {1: "0", 2: "0", 8: "0", 6: "0", 7: "0", 4: "0", 5: "0", 3: "1"},
+    }
+    mock_timecamp_api.get_user_roles.return_value = {
+        "1": [{"group_id": GROUP_TEAM_A, "role_id": "3"}],
+        "6": [{"group_id": GROUP_REGION, "role_id": "3"}],
+        "7": [{"group_id": GROUP_COPY_TEAM_A, "role_id": "3"}],
+        "8": [{"group_id": GROUP_INTERNS, "role_id": "3"}],
+    }
+    mock_timecamp_api.add_group.return_value = "900"
+
+
+def deleted_group_ids(mock_timecamp_api):
+    return [args.args[0] for args in mock_timecamp_api.delete_group.call_args_list]
+
+
+class TestManualGroupPaths:
+    """TIMECAMP_MANUAL_GROUP_IDS: path matching sees through hand-made groups."""
+
+    def test_paths_skip_manual_group_and_prefer_group_inside(
+        self, mock_timecamp_api, mock_timecamp_config
+    ):
+        configure_manual_groups_api(mock_timecamp_api, mock_timecamp_config)
+        sync = TimeCampSynchronizer(mock_timecamp_api, mock_timecamp_config)
+
+        paths = sync._build_group_paths(manual_groups_tree())
+
+        assert "Manual_Group" not in "/".join(paths)
+        assert paths["Company/Region/Team_A"]["group_id"] == GROUP_TEAM_A
+        assert paths["Company/Region/Team_B"]["group_id"] == GROUP_TEAM_B
+        assert paths["Company/Region/Team_A/Juniors"]["group_id"] == GROUP_JUNIORS
+        assert paths["Company/Region/Team_A/Juniors/Interns"]["group_id"] == GROUP_INTERNS
+        path_group_ids = {group["group_id"] for group in paths.values()}
+        assert GROUP_COPY_TEAM_A not in path_group_ids
+        assert GROUP_COPY_JUNIORS not in path_group_ids
+
+    def test_group_inside_wins_for_any_order(self, mock_timecamp_api, mock_timecamp_config):
+        configure_manual_groups_api(mock_timecamp_api, mock_timecamp_config)
+        groups = [
+            {"group_id": GROUP_ROOT, "name": "Company", "parent_id": "0"},
+            {"group_id": GROUP_REGION, "name": "Region", "parent_id": GROUP_ROOT},
+            {"group_id": GROUP_COPY_TEAM_A, "name": "Team_A", "parent_id": GROUP_REGION},
+            {"group_id": "420", "name": "Team_A ", "parent_id": GROUP_REGION},
+            {"group_id": GROUP_TEAM_A, "name": "Team_A", "parent_id": GROUP_MANUAL},
+            {"group_id": GROUP_MANUAL, "name": "Manual_Group", "parent_id": GROUP_REGION},
+        ]
+        sync = TimeCampSynchronizer(mock_timecamp_api, mock_timecamp_config)
+
+        view = sync._group_view(groups)
+
+        assert sync._paths_for_visible_groups(view.visible)["Company/Region/Team_A"]["group_id"] == GROUP_TEAM_A
+        assert view.copy_of == {GROUP_COPY_TEAM_A: GROUP_TEAM_A, "420": GROUP_TEAM_A}
+
+    def test_same_name_groups_without_manual_group_keep_last_one_wins(
+        self, mock_timecamp_api, mock_timecamp_config
+    ):
+        mock_timecamp_config.manual_group_ids = set()
+        groups = [
+            {"group_id": "100", "name": "Company", "parent_id": "0"},
+            {"group_id": "200", "name": "Team", "parent_id": "100"},
+            {"group_id": "201", "name": "Team", "parent_id": "100"},
+        ]
+        sync = TimeCampSynchronizer(mock_timecamp_api, mock_timecamp_config)
+
+        view = sync._group_view(groups)
+
+        assert [group["group_id"] for group in view.visible if group["name"] == "Team"] == ["201"]
+        assert view.copy_of == {}
+
+    def test_logs_copies_and_unknown_configured_group_ids(
+        self, mock_timecamp_api, mock_timecamp_config, caplog
+    ):
+        configure_manual_groups_api(mock_timecamp_api, mock_timecamp_config)
+        mock_timecamp_config.manual_group_ids = {int(GROUP_MANUAL), 777}
+        mock_timecamp_config.frozen_group_ids = {int(GROUP_MANUAL), 888}
+        sync = TimeCampSynchronizer(mock_timecamp_api, mock_timecamp_config)
+
+        with caplog.at_level("WARNING", logger="timecamp_sync_v2"):
+            sync._sync_groups({"Region", "Region/Team_A"}, dry_run=True)
+
+        assert "TIMECAMP_MANUAL_GROUP_IDS has group IDs that are not in TimeCamp: 777" in caplog.text
+        assert "TIMECAMP_FROZEN_GROUP_IDS has group IDs that are not in TimeCamp: 888" in caplog.text
+        assert (
+            "Group 'Team_A' (ID: 410) repeats group ID 400 inside a manual group. "
+            "Sync uses ID 400 and ignores ID 410 and its subgroups"
+        ) in caplog.text
+
+    def test_without_manual_group_dry_run_creates_copies(
+        self, mock_timecamp_api, mock_timecamp_config, caplog
+    ):
+        """Right after the groups are moved by hand, sync would make copies under Region."""
+        configure_manual_groups_api(mock_timecamp_api, mock_timecamp_config, protect=False)
+        mock_timecamp_api.get_groups.return_value = [
+            group for group in manual_groups_tree()
+            if group["group_id"] not in {GROUP_COPY_TEAM_A, GROUP_COPY_JUNIORS}
+        ]
+        sync = TimeCampSynchronizer(mock_timecamp_api, mock_timecamp_config)
+
+        with caplog.at_level("INFO", logger="timecamp_sync_v2"):
+            sync.sync(manual_groups_source_users(), dry_run=True)
+
+        assert "[DRY RUN] Would create group: Team_A under parent 200" in caplog.text
+        assert "[DRY RUN] Would create group: Team_B under parent 200" in caplog.text
+        assert "[DRY RUN] Would create group: Juniors under parent -1" in caplog.text
+
+    def test_missing_subgroup_is_created_under_the_matched_parent(
+        self, mock_timecamp_api, mock_timecamp_config, caplog
+    ):
+        configure_manual_groups_api(mock_timecamp_api, mock_timecamp_config)
+        sync = TimeCampSynchronizer(mock_timecamp_api, mock_timecamp_config)
+
+        with caplog.at_level("INFO", logger="timecamp_sync_v2"):
+            sync._sync_groups({"Region", "Region/Team_A", "Region/Team_A/New_Team"}, dry_run=True)
+
+        assert "[DRY RUN] Would create group: New_Team under parent 400" in caplog.text
+        assert "[DRY RUN] Would create group: Team_A" not in caplog.text
+        mock_timecamp_api.add_group.assert_not_called()
+
+
+class TestFrozenGroupUsers:
+    """TIMECAMP_FROZEN_GROUP_IDS: users already in the group stay as they are."""
+
+    def test_dry_run_does_not_create_or_rewrite_protected_subgroups(
+        self, mock_timecamp_api, mock_timecamp_config, caplog
+    ):
+        configure_manual_groups_api(mock_timecamp_api, mock_timecamp_config)
+        sync = TimeCampSynchronizer(mock_timecamp_api, mock_timecamp_config)
+
+        with caplog.at_level("INFO", logger="timecamp_sync_v2"):
+            sync.sync(manual_groups_source_users(), dry_run=True)
+
+        assert "Would create group" not in caplog.text
+        assert "Would update user mover@example.test: group to 'Region/Team_A' (ID: 400)" in caplog.text
+        assert "Would update user olddup@example.test: group to 'Region/Team_A' (ID: 400)" in caplog.text
+        assert "Would create user: newbie@example.test in group 'Region/Team_A/Juniors/Interns'" in caplog.text
+        assert "Skipping updates for user lead@example.test" in caplog.text
+        assert "Skipping updates for user intern@example.test" in caplog.text
+        assert "Skipping updates for user returning@example.test" in caplog.text
+        assert "Would re-enable user returning@example.test" not in caplog.text
+        assert "Would deactivate user ghost@example.test" in caplog.text
+        assert "Would deactivate user inactive@example.test" in caplog.text
+        assert "Would move" not in caplog.text
+        mock_timecamp_api.add_group.assert_not_called()
+        mock_timecamp_api.update_user.assert_not_called()
+        mock_timecamp_api.add_user.assert_not_called()
+
+    def test_sync_moves_outsiders_in_and_disables_frozen_users_in_place(
+        self, mock_timecamp_api, mock_timecamp_config
+    ):
+        configure_manual_groups_api(mock_timecamp_api, mock_timecamp_config)
+        sync = TimeCampSynchronizer(mock_timecamp_api, mock_timecamp_config)
+
+        with patch("timecamp_sync_users.time.sleep"):
+            sync.sync(manual_groups_source_users(), dry_run=False)
+
+        mock_timecamp_api.add_group.assert_not_called()
+        mock_timecamp_api.add_user.assert_called_once_with(
+            "newbie@example.test", "Newbie", GROUP_INTERNS
+        )
+        assert mock_timecamp_api.update_user.call_args_list == [
+            call(6, {"groupId": GROUP_TEAM_A}, GROUP_REGION),
+            call(7, {"groupId": GROUP_TEAM_A}, GROUP_COPY_TEAM_A),
+        ]
+        disabled = [
+            args
+            for args in mock_timecamp_api.update_user_setting.call_args_list
+            if args.args[1] == "disabled_user"
+        ]
+        assert disabled == [
+            call(4, "disabled_user", "1"),
+            call(5, "disabled_user", "1"),
+        ]
+        assert call(3, "disabled_user", "0") not in mock_timecamp_api.update_user_setting.call_args_list
+        assert sync.frozen_subtree_ids == {
+            GROUP_MANUAL, GROUP_TEAM_A, GROUP_TEAM_B, GROUP_JUNIORS, GROUP_INTERNS
+        }
+        # The mocked user list still has olddup in the copy, so only its empty subgroup goes.
+        assert deleted_group_ids(mock_timecamp_api) == [int(GROUP_COPY_JUNIORS)]
+
+    def test_frozen_user_keeps_custom_fields(self, mock_timecamp_api, mock_timecamp_config):
+        sync = TimeCampSynchronizer(mock_timecamp_api, mock_timecamp_config)
+        sync.frozen_subtree_ids = {GROUP_TEAM_A}
+        sync.custom_field_values = {1: {7: "OLD"}}
+        existing = {
+            "user_id": "1",
+            "email": "lead@example.test",
+            "display_name": "Lead Old",
+            "group_id": GROUP_TEAM_A,
+            "is_enabled": False,
+        }
+        source = {
+            "timecamp_user_name": "Lead New",
+            "timecamp_role": "supervisor",
+            "timecamp_real_email": "lead.real@example.test",
+            "timecamp_external_id": "ext-lead",
+            "timecamp_custom_fields": {"Cost center": "NEW"},
+        }
+
+        sync._update_existing_user(
+            existing, source, GROUP_TEAM_B, "Region/Team_B",
+            {}, {}, {}, {}, False, dry_run=False
+        )
+
+        mock_timecamp_api.update_user.assert_not_called()
+        mock_timecamp_api.update_user_setting.assert_not_called()
+        mock_timecamp_api.set_additional_email.assert_not_called()
+        mock_timecamp_api.assign_custom_field_value.assert_not_called()
+
+
+class TestManualGroupCopyCleanup:
+    """Empty copies of groups inside a manual group are deleted at the end of sync."""
+
+    def configure(self, mock_timecamp_api, mock_timecamp_config, groups, users):
+        mock_timecamp_config.root_group_id = int(GROUP_ROOT)
+        mock_timecamp_config.manual_group_ids = {int(GROUP_MANUAL)}
+        mock_timecamp_config.frozen_group_ids = {int(GROUP_MANUAL)}
+        mock_timecamp_api.get_groups.return_value = groups
+        mock_timecamp_api.get_users.return_value = users
+        return TimeCampSynchronizer(mock_timecamp_api, mock_timecamp_config)
+
+    def test_deletes_empty_copy_and_its_subgroups_bottom_up(
+        self, mock_timecamp_api, mock_timecamp_config
+    ):
+        groups = manual_groups_tree() + [
+            {"group_id": "420", "name": "Team_A", "parent_id": GROUP_REGION},
+            {"group_id": "430", "name": "Other", "parent_id": GROUP_REGION},
+            {"group_id": "440", "name": "Empty inside", "parent_id": GROUP_MANUAL},
+        ]
+        users = [
+            {"user_id": "1", "group_id": GROUP_TEAM_A},
+            {"user_id": "7", "group_id": "420"},
+        ]
+        sync = self.configure(mock_timecamp_api, mock_timecamp_config, groups, users)
+
+        sync._remove_empty_manual_group_copies(dry_run=False)
+
+        assert deleted_group_ids(mock_timecamp_api) == [int(GROUP_COPY_JUNIORS), int(GROUP_COPY_TEAM_A)]
+
+    def test_keeps_same_name_groups_at_other_places_and_outside_root(
+        self, mock_timecamp_api, mock_timecamp_config
+    ):
+        groups = [{"group_id": "1", "name": "Account", "parent_id": "0"}] + [
+            {**group, "parent_id": "1"} if group["group_id"] == GROUP_ROOT else group
+            for group in manual_groups_tree()
+        ] + [
+            {"group_id": "500", "name": "Other_Region", "parent_id": GROUP_ROOT},
+            {"group_id": "501", "name": "Juniors", "parent_id": "500"},
+            {"group_id": "502", "name": "Team_A", "parent_id": "500"},
+            {"group_id": "900", "name": "Juniors", "parent_id": "1"},
+        ]
+        sync = self.configure(mock_timecamp_api, mock_timecamp_config, groups, [])
+
+        sync._remove_empty_manual_group_copies(dry_run=False)
+
+        assert deleted_group_ids(mock_timecamp_api) == [int(GROUP_COPY_JUNIORS), int(GROUP_COPY_TEAM_A)]
+
+    def test_keeps_copies_outside_the_sync_root(self, mock_timecamp_api, mock_timecamp_config):
+        groups = [
+            {"group_id": "1", "name": "Account", "parent_id": "0"},
+            {"group_id": GROUP_ROOT, "name": "Company", "parent_id": "1"},
+            {"group_id": "50", "name": "Other_Company", "parent_id": "1"},
+            {"group_id": "60", "name": "Other_Manual", "parent_id": "50"},
+            {"group_id": "61", "name": "Team_X", "parent_id": "60"},
+            {"group_id": "51", "name": "Team_X", "parent_id": "50"},
+        ]
+        sync = self.configure(mock_timecamp_api, mock_timecamp_config, groups, [])
+        mock_timecamp_config.manual_group_ids = {60}
+
+        sync._remove_empty_manual_group_copies(dry_run=False)
+
+        mock_timecamp_api.delete_group.assert_not_called()
+
+    def test_keeps_copy_that_only_has_a_disabled_user(self, mock_timecamp_api, mock_timecamp_config):
+        groups = [group for group in manual_groups_tree() if group["group_id"] != GROUP_COPY_JUNIORS]
+        users = [{"user_id": "3", "group_id": GROUP_COPY_TEAM_A, "is_enabled": False}]
+        sync = self.configure(mock_timecamp_api, mock_timecamp_config, groups, users)
+
+        sync._remove_empty_manual_group_copies(dry_run=False)
+
+        mock_timecamp_api.delete_group.assert_not_called()
+
+    def test_dry_run_only_logs(self, mock_timecamp_api, mock_timecamp_config, caplog):
+        sync = self.configure(mock_timecamp_api, mock_timecamp_config, manual_groups_tree(), [])
+
+        with caplog.at_level("INFO", logger="timecamp_sync_v2"):
+            sync._remove_empty_manual_group_copies(dry_run=True)
+
+        mock_timecamp_api.delete_group.assert_not_called()
+        assert "[DRY RUN] Would remove empty duplicate group: 'Juniors' (ID: 411)" in caplog.text
+        assert "[DRY RUN] Would remove empty duplicate group: 'Team_A' (ID: 410)" in caplog.text
+        assert "Would remove 2 empty duplicate group(s)" in caplog.text
+
+    def test_does_nothing_without_manual_groups(self, mock_timecamp_api, mock_timecamp_config):
+        sync = self.configure(mock_timecamp_api, mock_timecamp_config, manual_groups_tree(), [])
+        mock_timecamp_config.manual_group_ids = set()
+
+        sync._remove_empty_manual_group_copies(dry_run=False)
+
+        mock_timecamp_api.get_groups.assert_not_called()
+        mock_timecamp_api.delete_group.assert_not_called()
+
+
+class TestRemoveEmptyGroupsWithManualAndFrozenGroups:
+    """TIMECAMP_REMOVE_EMPTY_GROUPS keeps manual groups and everything under frozen groups."""
+
+    def test_keeps_empty_manual_and_frozen_groups(self, mock_timecamp_api, mock_timecamp_config):
+        mock_timecamp_config.root_group_id = int(GROUP_ROOT)
+        mock_timecamp_config.remove_empty_groups = True
+        mock_timecamp_config.manual_group_ids = {int(GROUP_MANUAL), 600}
+        mock_timecamp_config.frozen_group_ids = {int(GROUP_MANUAL)}
+        mock_timecamp_api.get_groups.return_value = [
+            {"group_id": GROUP_ROOT, "name": "Company", "parent_id": "0"},
+            {"group_id": GROUP_REGION, "name": "Region", "parent_id": GROUP_ROOT},
+            {"group_id": GROUP_MANUAL, "name": "Manual_Group", "parent_id": GROUP_REGION},
+            {"group_id": GROUP_TEAM_A, "name": "Team_A", "parent_id": GROUP_MANUAL},
+            {"group_id": GROUP_JUNIORS, "name": "Juniors", "parent_id": GROUP_TEAM_A},
+            {"group_id": "440", "name": "Empty inside", "parent_id": GROUP_MANUAL},
+            {"group_id": "500", "name": "Empty elsewhere", "parent_id": GROUP_ROOT},
+            {"group_id": "600", "name": "Manual only", "parent_id": GROUP_ROOT},
+        ]
+        mock_timecamp_api.get_users.return_value = []
+        sync = TimeCampSynchronizer(mock_timecamp_api, mock_timecamp_config)
+
+        sync._remove_empty_groups(dry_run=False)
+
+        assert deleted_group_ids(mock_timecamp_api) == [500]

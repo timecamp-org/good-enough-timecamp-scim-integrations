@@ -33,6 +33,8 @@ TIMECAMP_CONFIG_ENV = {
     "TIMECAMP_REMOVE_EMPTY_GROUPS": "removeEmptyGroups",
     "TIMECAMP_SSL_VERIFY": "sslVerify",
     "TIMECAMP_SYNC_PERSISTENT_SETTINGS": "syncPersistentSettings",
+    "TIMECAMP_MANUAL_GROUP_IDS": "manualGroupIds",
+    "TIMECAMP_FROZEN_GROUP_IDS": "frozenGroupIds",
 }
 
 

@@ -130,6 +130,10 @@ Common environment variables
   value: {{ .disabledUsersGroupId | quote }}
 - name: TIMECAMP_SYNC_PERSISTENT_SETTINGS
   value: {{ .syncPersistentSettings | quote }}
+- name: TIMECAMP_MANUAL_GROUP_IDS
+  value: {{ .manualGroupIds | quote }}
+- name: TIMECAMP_FROZEN_GROUP_IDS
+  value: {{ .frozenGroupIds | quote }}
 {{- end }}
 {{- /* BambooHR Configuration */ -}}
 {{- with .Values.config.bamboohr }}

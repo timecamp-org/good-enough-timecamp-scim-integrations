@@ -9,12 +9,12 @@ import os
 import json
 import time
 import argparse
-from typing import Dict, List, Any, Set, Tuple, Optional
+from typing import Any, Callable, Dict, Iterable, List, NamedTuple, Optional, Set, Tuple
 import requests
 from dotenv import load_dotenv
 from common.custom_fields import custom_field_values_equal, is_valid_number
 from common.logger import setup_logger
-from common.utils import TimeCampConfig, obfuscate_secret
+from common.utils import TimeCampConfig, collect_subtree_group_ids, obfuscate_secret
 from common.api import TimeCampAPI
 from common.storage import load_json_file, save_json_file, file_exists
 
@@ -38,6 +38,31 @@ def obfuscate_secret(value):
     return value[:2] + "*" * (len(value) - 4) + value[-2:]
 
 
+class GroupView(NamedTuple):
+    """TimeCamp groups as the source paths see them."""
+
+    # Groups that path matching uses. Each has 'visible_parent_id', the parent the source path uses.
+    visible: List[Dict[str, Any]]
+    # Group outside a manual group that repeats a group inside it -> ID of the group inside
+    copy_of: Dict[str, str]
+
+
+def format_ids(ids: Iterable[int]) -> str:
+    """Comma-separated sorted IDs for logs, or '(not set)'."""
+    return ', '.join(str(group_id) for group_id in sorted(ids)) or '(not set)'
+
+
+def group_depth(group_id: str, groups_by_id: Dict[str, Dict[str, Any]]) -> int:
+    """Number of known ancestors of a group, including itself. Safe for broken parent loops."""
+    depth = 0
+    seen: Set[str] = set()
+    while group_id in groups_by_id and group_id not in seen:
+        seen.add(group_id)
+        group_id = str(groups_by_id[group_id].get('parent_id', '0'))
+        depth += 1
+    return depth
+
+
 class TimeCampSynchronizer:
     """Handles synchronization of users and groups with TimeCamp."""
     
@@ -53,25 +78,98 @@ class TimeCampSynchronizer:
         self.custom_field_values: Optional[Dict[int, Dict[int, Optional[str]]]] = None
         self.custom_fields_unavailable = False
         self.reported_custom_field_problems: Set[str] = set()
-        
+        self.frozen_subtree_ids: Set[str] = set()
+
+    def _group_view(self, groups: List[Dict[str, Any]]) -> GroupView:
+        """Return the groups as the source paths see them.
+
+        Manual groups are transparent: each child hangs under the nearest
+        non-manual ancestor, so the source path Region/Team_A matches Team_A in
+        Region/Manual_Group/Team_A. When the same name is at the same place
+        inside and outside a manual group, the group inside wins. The group
+        outside is a copy: path matching ignores it and its subgroups.
+        Other groups with the same name at the same place work as before:
+        the last one wins.
+        """
+        manual_ids = {str(group_id) for group_id in self.config.manual_group_ids}
+        by_id = {str(group['group_id']): group for group in groups}
+
+        def visible_parent_id(group: Dict[str, Any]) -> str:
+            parent_id = str(group.get('parent_id', '0'))
+            while parent_id in manual_ids and parent_id in by_id:
+                parent_id = str(by_id[parent_id].get('parent_id', '0'))
+            return parent_id
+
+        same_place: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+        for group in groups:
+            if str(group['group_id']) in manual_ids:
+                continue
+            parent_id = visible_parent_id(group)
+            entry = {
+                'group_id': group['group_id'],
+                'name': group['name'].strip(),
+                'parent_id': group.get('parent_id'),
+                'visible_parent_id': parent_id,
+                'in_manual_group': parent_id != str(group.get('parent_id', '0')),
+            }
+            same_place.setdefault((parent_id, entry['name']), []).append(entry)
+
+        winners: List[Dict[str, Any]] = []
+        copy_of: Dict[str, str] = {}
+        for entries in same_place.values():
+            inside = [entry for entry in entries if entry['in_manual_group']]
+            winner = (inside or entries)[-1]
+            winners.append(winner)
+            if inside:
+                for entry in entries:
+                    if not entry['in_manual_group']:
+                        copy_of[str(entry['group_id'])] = str(winner['group_id'])
+
+        winner_ids = {str(entry['group_id']) for entry in winners}
+        losers = set(by_id) - manual_ids - winner_ids
+        hidden = collect_subtree_group_ids(groups, losers) - manual_ids
+        visible = [entry for entry in winners if str(entry['group_id']) not in hidden]
+        return GroupView(visible=visible, copy_of=copy_of)
+
     def _build_group_paths(self, groups: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
         """Build a map of full paths to group details from flat group list."""
-        groups_by_id = {str(g['group_id']): g for g in groups}
+        return self._paths_for_visible_groups(self._group_view(groups).visible)
+
+    def _log_group_config_problems(self, groups: List[Dict[str, Any]], view: GroupView) -> None:
+        """Warn about configured group IDs that do not exist and about copies of manual subgroups."""
+        groups_by_id = {str(group['group_id']): group for group in groups}
+        for variable, group_ids in (
+            ('TIMECAMP_MANUAL_GROUP_IDS', self.config.manual_group_ids),
+            ('TIMECAMP_FROZEN_GROUP_IDS', self.config.frozen_group_ids),
+        ):
+            unknown = sorted(str(group_id) for group_id in group_ids if str(group_id) not in groups_by_id)
+            if unknown:
+                logger.warning(f"{variable} has group IDs that are not in TimeCamp: {', '.join(unknown)}")
+
+        for copy_id, inside_id in view.copy_of.items():
+            logger.warning(
+                f"Group '{groups_by_id[copy_id]['name'].strip()}' (ID: {copy_id}) repeats group ID {inside_id} "
+                f"inside a manual group. Sync uses ID {inside_id} and ignores ID {copy_id} and its subgroups"
+            )
+
+    def _paths_for_visible_groups(self, visible: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+        """Build source paths from GroupView.visible groups."""
+        groups_by_id = {str(group['group_id']): group for group in visible}
         path_map = {}
         
-        for group in groups:
+        for group in visible:
             path_parts = []
             current = group
             
-            # Follow the parent chain to build the full path
+            # Follow the visible parent chain so manual groups stay transparent
             while current:
-                path_parts.insert(0, current['name'].strip())
-                current = groups_by_id.get(str(current.get('parent_id')))
+                path_parts.insert(0, current['name'])
+                current = groups_by_id.get(str(current.get('visible_parent_id')))
                 
             full_path = '/'.join(path_parts)
             path_map[full_path] = {
                 'group_id': group['group_id'],
-                'name': group['name'].strip(),
+                'name': group['name'],
                 'parent_id': group.get('parent_id')
             }
             
@@ -103,18 +201,21 @@ class TimeCampSynchronizer:
         """Synchronize required group structure with TimeCamp."""
         # Get current groups
         current_groups = self.api.get_groups()
-        current_paths = self._build_group_paths(current_groups)
+        self.frozen_subtree_ids = collect_subtree_group_ids(
+            current_groups, self.config.frozen_group_ids
+        )
+        view = self._group_view(current_groups)
+        self._log_group_config_problems(current_groups, view)
+        current_paths = self._paths_for_visible_groups(view.visible)
         
         logger.debug(f"Current group paths in TimeCamp: {list(current_paths.keys())}")
         logger.debug(f"Required group paths: {required_groups}")
         
-        # Organize groups by parent for efficient lookup
+        # Organize visible groups by the parent the source path uses.
+        # Children of a manual group are stored under its non-manual ancestor.
         groups_by_parent = {}
-        for group in current_groups:
-            parent_id = str(group.get('parent_id', '0'))
-            if parent_id not in groups_by_parent:
-                groups_by_parent[parent_id] = {}
-            groups_by_parent[parent_id][group['name'].strip()] = group
+        for group in view.visible:
+            groups_by_parent.setdefault(group['visible_parent_id'], {})[group['name']] = group
         
         # Process each required path
         for full_path in sorted(required_groups, key=lambda x: len(x.split('/'))):
@@ -316,6 +417,16 @@ class TimeCampSynchronizer:
         # Skip ignored users
         if user_id in self.config.ignored_user_ids:
             logger.debug(f"Skipping ignored user: {email} (ID: {user_id})")
+            return
+
+        # Users already inside a frozen subtree stay as they are.
+        # New users and users moving in from other groups are handled before this,
+        # because their current group is outside the subtree.
+        if str(existing_user.get('group_id')) in self.frozen_subtree_ids:
+            logger.info(
+                f"Skipping updates for user {email} (ID: {user_id}) "
+                f"in frozen group {existing_user.get('group_id')}"
+            )
             return
         
         # Skip manually added users if configured
@@ -639,13 +750,19 @@ class TimeCampSynchronizer:
             # Skip ignored users
             if user_id in self.config.ignored_user_ids:
                 continue
+
+            # Frozen users are disabled in place and are not moved to the disabled group.
+            move_to_disabled_group = (
+                self.config.disabled_users_group_id > 0
+                and str(tc_user.get('group_id')) not in self.frozen_subtree_ids
+            )
             
             # Move already disabled users to disabled group if configured
             if not tc_user.get('is_enabled', True):
                 # Clear any stale pending entry — user is already disabled and not in active source
                 if self.config.persistent_settings:
                     self._clear_pending_for_user(user_id)
-                if self.config.disabled_users_group_id > 0:
+                if move_to_disabled_group:
                     if str(tc_user.get('group_id')) == str(self.config.disabled_users_group_id):
                         logger.debug(
                             f"Skipping move for already disabled user {email} "
@@ -712,7 +829,7 @@ class TimeCampSynchronizer:
                     if self.config.persistent_settings:
                         self._clear_pending_for_user(user_id)
                     logger.info(f"Skipping deactivation for user {email} ({reason}) due to disable_user_deactivation config.")
-                    if self.config.disabled_users_group_id > 0:
+                    if move_to_disabled_group:
                         if str(tc_user.get('group_id')) == str(self.config.disabled_users_group_id):
                             logger.debug(
                                 f"Skipping move for user {email} "
@@ -741,7 +858,7 @@ class TimeCampSynchronizer:
                         self.api.update_user_setting(user_id, 'added_manually', '0')
 
                     # Move to disabled users group if configured
-                    if self.config.disabled_users_group_id > 0:
+                    if move_to_disabled_group:
                         if str(tc_user.get('group_id')) == str(self.config.disabled_users_group_id):
                             logger.debug(
                                 f"Skipping move for deactivated user {email} "
@@ -753,7 +870,7 @@ class TimeCampSynchronizer:
 
                 else:
                     logger.info(f"[DRY RUN] Would deactivate user {email} ({reason})")
-                    if self.config.disabled_users_group_id > 0:
+                    if move_to_disabled_group:
                         if str(tc_user.get('group_id')) == str(self.config.disabled_users_group_id):
                             logger.debug(
                                 f"[DRY RUN] Skipping move for deactivated user {email} "
@@ -986,6 +1103,61 @@ class TimeCampSynchronizer:
                 for name, value in settings.items():
                     logger.info(f"[DRY RUN] Would apply pending {name}={value} for user {email} (ID: {user_id})")
 
+    def _kept_group_ids(self, groups: List[Dict[str, Any]]) -> Set[str]:
+        """Groups that cleanup never deletes: manual groups, and frozen groups with all their subgroups."""
+        return (
+            collect_subtree_group_ids(groups, self.config.frozen_group_ids)
+            | {str(group_id) for group_id in self.config.manual_group_ids}
+        )
+
+    def _delete_empty_groups(
+        self,
+        candidate_ids: Iterable[str],
+        all_groups: List[Dict[str, Any]],
+        all_users: List[Dict[str, Any]],
+        dry_run: bool,
+        label: str,
+        keep_reason: Callable[[str], Optional[str]] = lambda group_id: None,
+    ) -> int:
+        """Delete empty candidate groups, deepest first. Return how many were (or would be) deleted.
+
+        A group is empty when no user is in it, also no disabled user, and it has
+        no subgroup left. A parent becomes empty when all its subgroups are deleted.
+        keep_reason returns why an empty group must stay, or None.
+        """
+        groups_by_id = {str(group['group_id']): group for group in all_groups}
+        children: Dict[str, List[str]] = {}
+        for group in all_groups:
+            children.setdefault(str(group.get('parent_id', '0')), []).append(str(group['group_id']))
+        groups_with_users = {str(user.get('group_id', '0')) for user in all_users}
+
+        removed: Set[str] = set()
+        for group_id in sorted(candidate_ids, key=lambda gid: (-group_depth(gid, groups_by_id), gid)):
+            if group_id in groups_with_users:
+                continue
+            if any(child_id not in removed for child_id in children.get(group_id, [])):
+                continue
+
+            group_name = groups_by_id[group_id]['name'] if group_id in groups_by_id else group_id
+            reason = keep_reason(group_id)
+            if reason:
+                logger.info(f"Skipping {reason}: '{group_name}' (ID: {group_id})")
+                continue
+
+            if dry_run:
+                logger.info(f"[DRY RUN] Would remove {label}: '{group_name}' (ID: {group_id})")
+                removed.add(group_id)
+                continue
+
+            logger.info(f"Removing {label}: '{group_name}' (ID: {group_id})")
+            try:
+                self.api.delete_group(int(group_id))
+                removed.add(group_id)
+            except Exception as e:
+                logger.warning(f"Failed to remove {label} '{group_name}' (ID: {group_id}): {e}")
+
+        return len(removed)
+
     def _remove_empty_groups(
         self,
         dry_run: bool = False,
@@ -997,115 +1169,80 @@ class TimeCampSynchronizer:
         If removing a leaf makes its parent empty (no users and no remaining children),
         the parent is removed too. Groups required by the current source hierarchy are
         protected even when user updates are disabled and they are temporarily empty.
+        The disabled users group, manual groups, and frozen groups with their
+        subgroups are kept too.
         """
-        # Fetch current groups and users
         all_groups = self.api.get_groups()
         all_users = self.api.get_users(include_enabled=False)
 
         root_group_id = str(self.config.root_group_id)
-
-        # Build set of groups under root_group_id (descendants only)
-        groups_by_id = {str(g['group_id']): g for g in all_groups}
-
-        # Build children map
-        children_map: Dict[str, List[str]] = {}
-        for g in all_groups:
-            parent_id = str(g.get('parent_id', '0'))
-            children_map.setdefault(parent_id, []).append(str(g['group_id']))
-
-        # Collect all descendant group IDs under root
-        descendants = set()
-        queue = list(children_map.get(root_group_id, []))
-        while queue:
-            gid = queue.pop()
-            descendants.add(gid)
-            queue.extend(children_map.get(gid, []))
-
+        descendants = collect_subtree_group_ids(all_groups, {root_group_id}) - {root_group_id}
         if not descendants:
             logger.debug("No descendant groups found under root group, nothing to clean up")
             return
 
-        # Build set of group IDs that have at least one user
-        groups_with_users = set()
-        for user in all_users:
-            gid = str(user.get('group_id', '0'))
-            groups_with_users.add(gid)
-
-        # Remove empty groups bottom-up: process deepest groups first
-        # Calculate depth for each descendant
-        def get_depth(group_id: str) -> int:
-            depth = 0
-            current = group_id
-            while current != root_group_id and current in groups_by_id:
-                current = str(groups_by_id[current].get('parent_id', '0'))
-                depth += 1
-            return depth
-
-        descendants_with_depth = [(gid, get_depth(gid)) for gid in descendants]
-        # Sort by depth descending (deepest first)
-        descendants_with_depth.sort(key=lambda x: x[1], reverse=True)
-
-        removed_count = 0
-        removed_ids = set()
-        protected_group_ids = {
-            str(group_id) for group_id in (protected_group_ids or set())
-        }
+        required_ids = {str(group_id) for group_id in (protected_group_ids or set())}
+        kept_ids = self._kept_group_ids(all_groups)
         disabled_users_group_id = (
             str(self.config.disabled_users_group_id)
             if self.config.disabled_users_group_id
             else None
         )
 
-        for gid, depth in descendants_with_depth:
-            # Skip if already removed (shouldn't happen, but safety check)
-            if gid in removed_ids:
-                continue
+        def keep_reason(group_id: str) -> Optional[str]:
+            if group_id in required_ids:
+                return "source-required empty group"
+            if group_id == disabled_users_group_id:
+                return "empty disabled users group"
+            if group_id in kept_ids:
+                return "empty manual or frozen group"
+            return None
 
-            # Check if group has users
-            if gid in groups_with_users:
-                continue
-
-            # Check if group has remaining children (not yet removed)
-            remaining_children = [
-                child_id for child_id in children_map.get(gid, [])
-                if child_id not in removed_ids
-            ]
-            if remaining_children:
-                continue
-
-            if gid in protected_group_ids:
-                group_name = groups_by_id[gid]['name'] if gid in groups_by_id else gid
-                logger.info(
-                    f"Skipping source-required empty group: '{group_name}' (ID: {gid})"
-                )
-                continue
-
-            if gid == disabled_users_group_id:
-                group_name = groups_by_id[gid]['name'] if gid in groups_by_id else gid
-                logger.info(
-                    f"Skipping empty disabled users group: '{group_name}' (ID: {gid})"
-                )
-                continue
-
-            # Group is empty (no users, no remaining children) — remove it
-            group_name = groups_by_id[gid]['name'] if gid in groups_by_id else gid
-            if not dry_run:
-                logger.info(f"Removing empty group: '{group_name}' (ID: {gid})")
-                try:
-                    self.api.delete_group(int(gid))
-                    removed_ids.add(gid)
-                    removed_count += 1
-                except Exception as e:
-                    logger.warning(f"Failed to remove empty group '{group_name}' (ID: {gid}): {e}")
-            else:
-                logger.info(f"[DRY RUN] Would remove empty group: '{group_name}' (ID: {gid})")
-                removed_ids.add(gid)
-                removed_count += 1
-
+        removed_count = self._delete_empty_groups(
+            descendants, all_groups, all_users, dry_run, "empty group", keep_reason
+        )
         if removed_count > 0:
             logger.info(f"{'Would remove' if dry_run else 'Removed'} {removed_count} empty group(s)")
         else:
             logger.info("No empty groups found to remove")
+
+    def _remove_empty_manual_group_copies(self, dry_run: bool = False) -> None:
+        """Delete empty copies of groups that are inside a manual group.
+
+        A copy is a group outside a manual group at the place a source path
+        points to, for example Region/Team_A next to Region/Manual_Group/Team_A,
+        together with its subgroups. Sync does not use copies and moves their
+        active users into the group inside. Only copies under
+        TIMECAMP_ROOT_GROUP_ID are deleted. Same-name groups at other places,
+        manual groups, frozen groups with their subgroups, and the disabled
+        users group stay.
+        """
+        if not self.config.manual_group_ids:
+            return
+
+        all_groups = self.api.get_groups()
+        view = self._group_view(all_groups)
+        if not view.copy_of:
+            return
+
+        root_group_id = str(self.config.root_group_id)
+        under_root = collect_subtree_group_ids(all_groups, {root_group_id}) - {root_group_id}
+        candidates = (
+            (collect_subtree_group_ids(all_groups, view.copy_of) & under_root)
+            - self._kept_group_ids(all_groups)
+            - {str(self.config.disabled_users_group_id)}
+        )
+        if not candidates:
+            return
+
+        all_users = self.api.get_users(include_enabled=False)
+        removed_count = self._delete_empty_groups(
+            candidates, all_groups, all_users, dry_run, "empty duplicate group"
+        )
+        if removed_count > 0:
+            logger.info(
+                f"{'Would remove' if dry_run else 'Removed'} {removed_count} empty duplicate group(s)"
+            )
 
     def sync(self, timecamp_users: List[Dict[str, Any]], dry_run: bool = False) -> None:
         """Main synchronization method."""
@@ -1126,6 +1263,10 @@ class TimeCampSynchronizer:
         # Step 3: Sync users
         logger.info("Synchronizing users...")
         self._sync_users(timecamp_users, group_structure, dry_run)
+
+        # Delete empty copies of groups that are inside a manual group, for example
+        # copies an earlier sync made before the manual group was configured.
+        self._remove_empty_manual_group_copies(dry_run)
 
         # Step 4: Remove empty groups if configured
         if self.config.remove_empty_groups:
@@ -1193,6 +1334,8 @@ def main():
         logger.info(f"  TIMECAMP_REPLACE_EMAIL_DOMAIN = {config.replace_email_domain or '(not set)'}")
         logger.info(f"  TIMECAMP_REMOVE_EMPTY_GROUPS = {config.remove_empty_groups}")
         logger.info(f"  TIMECAMP_SYNC_PERSISTENT_SETTINGS = {config.persistent_settings}")
+        logger.info(f"  TIMECAMP_MANUAL_GROUP_IDS = {format_ids(config.manual_group_ids)}")
+        logger.info(f"  TIMECAMP_FROZEN_GROUP_IDS = {format_ids(config.frozen_group_ids)}")
         logger.info("==========================================")
         
         # Check if input file exists

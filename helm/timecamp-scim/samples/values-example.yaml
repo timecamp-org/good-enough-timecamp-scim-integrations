@@ -46,6 +46,8 @@ config:
     replaceEmailDomain: ""
     disabledUsersGroupId: 0  # Set a TimeCamp group ID to move disabled users there
     syncPersistentSettings: false
+    manualGroupIds: ""  # Comma-separated IDs of hand-made groups. Path matching sees through them; empty copies next to them are deleted.
+    frozenGroupIds: ""  # Comma-separated group IDs. Users already there stay in place; sync only adds users and disables missing ones.
 
   # Configure based on your HR system
   bamboohr:

@@ -1,7 +1,7 @@
 import os
-from typing import Optional, Set, Dict, Any
+from typing import Any, Dict, Iterable, List, Optional, Set
 from dotenv import load_dotenv
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 @dataclass
 class TimeCampConfig:
@@ -35,6 +35,10 @@ class TimeCampConfig:
     remove_empty_groups: bool
     ssl_verify: bool
     persistent_settings: bool
+    # Groups made by hand in TimeCamp that the source does not have. Path matching sees through them.
+    manual_group_ids: Set[int] = field(default_factory=set)
+    # Groups whose users sync keeps in place. It only adds users and disables missing ones there.
+    frozen_group_ids: Set[int] = field(default_factory=set)
 
     @classmethod
     def from_env(cls, validate_auth: bool = True) -> 'TimeCampConfig':
@@ -82,6 +86,12 @@ class TimeCampConfig:
         remove_empty_groups = os.getenv('TIMECAMP_REMOVE_EMPTY_GROUPS', 'false').lower() == 'true'
         ssl_verify = os.getenv('TIMECAMP_SSL_VERIFY', 'false').lower() == 'true'
         persistent_settings = os.getenv('TIMECAMP_SYNC_PERSISTENT_SETTINGS', 'false').lower() == 'true'
+        manual_group_ids = parse_id_list(
+            os.getenv('TIMECAMP_MANUAL_GROUP_IDS', ''), 'TIMECAMP_MANUAL_GROUP_IDS'
+        )
+        frozen_group_ids = parse_id_list(
+            os.getenv('TIMECAMP_FROZEN_GROUP_IDS', ''), 'TIMECAMP_FROZEN_GROUP_IDS'
+        )
         
         # Parse ignored user IDs
         ignored_user_ids = {
@@ -89,6 +99,12 @@ class TimeCampConfig:
             for uid in ignored_user_ids_str.split(',') 
             if uid.strip()
         }
+
+        root_group_id_int = int(root_group_id) if root_group_id else 0
+        if root_group_id_int in manual_group_ids or root_group_id_int in frozen_group_ids:
+            raise ValueError(
+                "TIMECAMP_MANUAL_GROUP_IDS and TIMECAMP_FROZEN_GROUP_IDS cannot contain TIMECAMP_ROOT_GROUP_ID"
+            )
         
         return cls(
             api_key=api_key,
@@ -119,8 +135,42 @@ class TimeCampConfig:
             prepare_transform_config=prepare_transform_config,
             remove_empty_groups=remove_empty_groups,
             ssl_verify=ssl_verify,
-            persistent_settings=persistent_settings
+            persistent_settings=persistent_settings,
+            manual_group_ids=manual_group_ids,
+            frozen_group_ids=frozen_group_ids,
         )
+
+def parse_id_list(value: Optional[str], variable_name: str = "value") -> Set[int]:
+    """Parse a comma-separated list of integer ids."""
+    ids = set()
+    for part in (value or "").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            ids.add(int(part))
+        except ValueError:
+            raise ValueError(
+                f"{variable_name} must be a comma-separated list of group IDs, got '{part}'"
+            ) from None
+    return ids
+
+def collect_subtree_group_ids(groups: List[Dict[str, Any]], root_ids: Iterable[Any]) -> Set[str]:
+    """Return the given group ids and every descendant group id, as strings."""
+    children: Dict[str, List[str]] = {}
+    for group in groups:
+        parent_id = str(group.get('parent_id', '0'))
+        children.setdefault(parent_id, []).append(str(group['group_id']))
+
+    found: Set[str] = set()
+    queue = [str(group_id) for group_id in root_ids]
+    while queue:
+        group_id = queue.pop()
+        if group_id in found:
+            continue
+        found.add(group_id)
+        queue.extend(children.get(group_id, []))
+    return found
 
 def obfuscate_secret(value):
     """Obfuscate a secret value, showing only first and last 2 characters."""

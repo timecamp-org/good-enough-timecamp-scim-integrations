@@ -1,5 +1,5 @@
 import os
-from typing import Optional, Set, Dict, Any, List
+from typing import Any, Dict, Iterable, List, Optional, Set
 from dotenv import load_dotenv
 from dataclasses import dataclass, field
 
@@ -35,9 +35,9 @@ class TimeCampConfig:
     remove_empty_groups: bool
     ssl_verify: bool
     persistent_settings: bool
-    # Groups that exist only in TimeCamp. Path matching skips them.
+    # Groups made by hand in TimeCamp that the source does not have. Path matching sees through them.
     manual_group_ids: Set[int] = field(default_factory=set)
-    # Groups whose subtree sync must not modify, except adding users and disabling missing ones in place.
+    # Groups whose users sync keeps in place. It only adds users and disables missing ones there.
     frozen_group_ids: Set[int] = field(default_factory=set)
 
     @classmethod
@@ -86,8 +86,12 @@ class TimeCampConfig:
         remove_empty_groups = os.getenv('TIMECAMP_REMOVE_EMPTY_GROUPS', 'false').lower() == 'true'
         ssl_verify = os.getenv('TIMECAMP_SSL_VERIFY', 'false').lower() == 'true'
         persistent_settings = os.getenv('TIMECAMP_SYNC_PERSISTENT_SETTINGS', 'false').lower() == 'true'
-        manual_group_ids = parse_id_list(os.getenv('TIMECAMP_MANUAL_GROUP_IDS', ''))
-        frozen_group_ids = parse_id_list(os.getenv('TIMECAMP_FROZEN_GROUP_IDS', ''))
+        manual_group_ids = parse_id_list(
+            os.getenv('TIMECAMP_MANUAL_GROUP_IDS', ''), 'TIMECAMP_MANUAL_GROUP_IDS'
+        )
+        frozen_group_ids = parse_id_list(
+            os.getenv('TIMECAMP_FROZEN_GROUP_IDS', ''), 'TIMECAMP_FROZEN_GROUP_IDS'
+        )
         
         # Parse ignored user IDs
         ignored_user_ids = {
@@ -136,16 +140,22 @@ class TimeCampConfig:
             frozen_group_ids=frozen_group_ids,
         )
 
-def parse_id_list(value: Optional[str]) -> Set[int]:
+def parse_id_list(value: Optional[str], variable_name: str = "value") -> Set[int]:
     """Parse a comma-separated list of integer ids."""
     ids = set()
     for part in (value or "").split(","):
         part = part.strip()
-        if part:
+        if not part:
+            continue
+        try:
             ids.add(int(part))
+        except ValueError:
+            raise ValueError(
+                f"{variable_name} must be a comma-separated list of group IDs, got '{part}'"
+            ) from None
     return ids
 
-def collect_subtree_group_ids(groups: List[Dict[str, Any]], root_ids: Set[int]) -> Set[str]:
+def collect_subtree_group_ids(groups: List[Dict[str, Any]], root_ids: Iterable[Any]) -> Set[str]:
     """Return the given group ids and every descendant group id, as strings."""
     children: Dict[str, List[str]] = {}
     for group in groups:

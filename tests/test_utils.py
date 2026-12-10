@@ -291,6 +291,11 @@ class TestManualAndFrozenGroupIds:
         assert parse_id_list("") == set()
         assert parse_id_list(None) == set()
 
+    @pytest.mark.parametrize("value", ["300,abc", "300;301", "3.5"])
+    def test_parse_id_list_names_the_variable_on_bad_value(self, value):
+        with pytest.raises(ValueError, match="TIMECAMP_MANUAL_GROUP_IDS must be a comma-separated list of group IDs"):
+            parse_id_list(value, "TIMECAMP_MANUAL_GROUP_IDS")
+
     def test_collect_subtree_group_ids_includes_descendants_only(self):
         groups = [
             {"group_id": "200", "parent_id": "100"},
